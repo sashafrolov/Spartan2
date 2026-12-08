@@ -2,12 +2,14 @@
 
 #[path = "utils.rs"]
 mod utils;
-use utils::read_color_png;
+use utils::{allocate_masked_input_evaluation, evaluate_masked_input_polynomial, read_color_png};
 
 use bellpepper_core::{ConstraintSystem, LinearCombination, SynthesisError, num::AllocatedNum};
 use ff::{Field, PrimeField, PrimeFieldBits};
 use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
 use spartan2::traits::{Engine, circuit::SpartanCircuit};
+
+const QUERY_BUDGET: usize = 1 << 14;
 
 // How many bytes to store in a field element. We could store 31 but 3 divides 30 evenly.
 pub const BYTES_PER_FIELD_ELEMENT: usize = 30;
@@ -49,6 +51,7 @@ pub struct MaskCircuit<Scalar: PrimeField> {
   mask: Vec<Vec<bool>>,
   logup_challenge_2: Scalar,
   input_polynomial_interpolation_challenge: Scalar,
+  input_polynomial_mask: Vec<Scalar>,
   public_input_poly_eval: Scalar,
   public_output_packed: Vec<Scalar>,
 }
@@ -70,7 +73,13 @@ impl<Scalar: PrimeField + PrimeFieldBits> MaskCircuit<Scalar> {
     // used; only the byte-range check below is a LogUp, so only this one is drawn.
     let logup_challenge_2 = generate_random_vector(1, base + 3).remove(0);
 
-    // Evaluate the input image polynomial interpolation.
+    // Sample the high-degree mask coefficients independently for each input.
+    let mut rng = rand::thread_rng();
+    let input_polynomial_mask: Vec<Scalar> = (0..QUERY_BUDGET)
+      .map(|_| Scalar::random(&mut rng))
+      .collect();
+
+    // Evaluate the masked input image polynomial.
     let flat_image_vals: Vec<(u8, u8, u8)> = image.iter().flatten().copied().collect();
     let mut packed_scalars: Vec<Scalar> = Vec::new();
     for chunk_vals in flat_image_vals.chunks(BYTES_PER_FIELD_ELEMENT / BYTES_PER_PIXEL) {
@@ -86,12 +95,11 @@ impl<Scalar: PrimeField + PrimeFieldBits> MaskCircuit<Scalar> {
       }
       packed_scalars.push(scalar);
     }
-    let public_input_poly_eval = packed_scalars
-      .iter()
-      .skip(1)
-      .fold(packed_scalars[0], |acc, s| {
-        acc * input_polynomial_interpolation_challenge + s
-      });
+    let public_input_poly_eval = evaluate_masked_input_polynomial(
+      &packed_scalars,
+      &input_polynomial_mask,
+      input_polynomial_interpolation_challenge,
+    );
 
     let mask = vec![vec![false; width]; height];
 
@@ -135,6 +143,7 @@ impl<Scalar: PrimeField + PrimeFieldBits> MaskCircuit<Scalar> {
       mask,
       logup_challenge_2,
       input_polynomial_interpolation_challenge,
+      input_polynomial_mask,
       public_input_poly_eval,
       public_output_packed,
     }
@@ -492,8 +501,7 @@ impl<E: Engine> SpartanCircuit<E> for MaskCircuit<E::Scalar> {
       .collect();
     let flat_image_vals: Vec<(u8, u8, u8)> = self.image.iter().flatten().copied().collect();
 
-    let mut packed_lcs: Vec<LinearCombination<E::Scalar>> = Vec::new();
-    let mut packed_scalars: Vec<E::Scalar> = Vec::new();
+    let mut packed_coefficients = Vec::new();
 
     for (chunk_vars, chunk_vals) in flat_image_vars
       .chunks(BYTES_PER_FIELD_ELEMENT / BYTES_PER_PIXEL)
@@ -513,51 +521,16 @@ impl<E: Engine> SpartanCircuit<E> for MaskCircuit<E::Scalar> {
         scalar = scalar + coeff * E::Scalar::from_u128(val2 as u128);
         coeff = coeff * E::Scalar::from_u128(1u128 << 8);
       }
-      packed_lcs.push(lc);
-      packed_scalars.push(scalar);
+      packed_coefficients.push((lc, scalar));
     }
 
-    // Evaluate packed_lcs as a polynomial at input_polynomial_interpolation_challenge using Horner's rule:
-    let mut input_poly_eval_prev: Option<AllocatedNum<E::Scalar>> = None;
-    let mut input_poly_eval_scalar = E::Scalar::ZERO;
-
-    for (k, (lc, scalar)) in packed_lcs.iter().zip(packed_scalars.iter()).enumerate() {
-      if let Some(prev) = &input_poly_eval_prev {
-        input_poly_eval_scalar =
-          input_poly_eval_scalar * self.input_polynomial_interpolation_challenge + scalar;
-
-        let input_eval_var =
-          AllocatedNum::alloc(cs.namespace(|| format!("input poly eval {k}")), || {
-            Ok(input_poly_eval_scalar)
-          })?;
-
-        cs.enforce(
-          || format!("input poly eval constraint {k}"),
-          |lc_a| lc_a + prev.get_variable(),
-          |lc_b| lc_b + allocated_input_polynomial_interpolation_challenge.get_variable(),
-          |lc_c| lc_c + input_eval_var.get_variable() - lc,
-        );
-
-        input_poly_eval_prev = Some(input_eval_var);
-      } else {
-        input_poly_eval_scalar = *scalar;
-
-        let input_eval_var =
-          AllocatedNum::alloc(cs.namespace(|| format!("input poly eval {k}")), || {
-            Ok(input_poly_eval_scalar)
-          })?;
-
-        cs.enforce(
-          || format!("input poly eval constraint {k}"),
-          |lc_a| lc_a + input_eval_var.get_variable(),
-          |lc_b| lc_b + CS::one(),
-          |lc_c| lc_c + lc,
-        );
-
-        input_poly_eval_prev = Some(input_eval_var);
-      }
-    }
-    let input_poly_eval = input_poly_eval_prev.unwrap();
+    let input_poly_eval = allocate_masked_input_evaluation(
+      cs,
+      self.input_polynomial_interpolation_challenge,
+      &allocated_input_polynomial_interpolation_challenge,
+      &self.input_polynomial_mask,
+      packed_coefficients,
+    )?;
     let public_input_poly_eval =
       AllocatedNum::alloc_input(cs.namespace(|| "public_input_poly_eval"), || {
         Ok(self.public_input_poly_eval)

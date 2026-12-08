@@ -16,6 +16,7 @@
 //!   VIDEO_FRAME_DIR=video_data/decomposed_frames
 //!   VIDEO_PCS_MODE=both            # both | channel | frame
 //!   VIDEO_PCS_MAX_FILES=30         # per phase: channel files (3 per frame) or frame files (1 per frame)
+//!   VIDEO_PCS_PADDING_COEFFS=16384 # random coefficients per polynomial (0 disables padding)
 //!   VIDEO_PCS_PRINT_PER_CHANNEL=1
 //!   PARALLEL_VERIFICATION=true
 //!   RAYON_NUM_THREADS=8
@@ -27,7 +28,7 @@ use ark_poly_commit::kzg10::{
 };
 use ark_serialize::{CanonicalSerialize, Compress};
 use image::ImageReader;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{Rng, SeedableRng, distributions::Standard, rngs::StdRng};
 use rayon::prelude::*;
 use std::{
   borrow::Cow,
@@ -44,6 +45,7 @@ use std::{
 const DEFAULT_CHANNEL_DIR: &str = "video_data/decomposed_frame_channels";
 const DEFAULT_FRAME_DIR: &str = "video_data/decomposed_frames";
 const BYTES_PER_FIELD_ELEMENT: usize = 30;
+const DEFAULT_PADDING_COEFFS: usize = 1 << 14;
 // Seed offset of `input_polynomial_interpolation_challenge` in the per-channel circuits
 // (resizing_circuit.rs, gaussian_blur_circuit.rs).
 const CHANNEL_INPUT_CHALLENGE_OFFSET: u64 = 3;
@@ -134,6 +136,7 @@ struct BenchmarkConfig {
   frame_dir: PathBuf,
   mode: BenchmarkMode,
   max_files: Option<usize>,
+  padding_coeffs: usize,
   print_per_channel: bool,
   parallel_verification: bool,
 }
@@ -206,6 +209,8 @@ impl BenchmarkConfig {
       ),
       mode: BenchmarkMode::from_env()?,
       max_files: optional_env_usize("VIDEO_PCS_MAX_FILES")?,
+      padding_coeffs: optional_env_usize("VIDEO_PCS_PADDING_COEFFS")?
+        .unwrap_or(DEFAULT_PADDING_COEFFS),
       print_per_channel: env_flag("VIDEO_PCS_PRINT_PER_CHANNEL"),
       parallel_verification: env_flag("PARALLEL_VERIFICATION"),
     })
@@ -246,7 +251,7 @@ fn run_authentication_phase(
   source_dir: &Path,
   config: &BenchmarkConfig,
   mut files: Vec<SourceFile>,
-  loader: fn(SourceFile) -> Result<PackedPolynomial, Box<dyn Error + Send + Sync>>,
+  loader: fn(SourceFile, usize) -> Result<PackedPolynomial, Box<dyn Error + Send + Sync>>,
 ) -> Result<(), Box<dyn Error>> {
   let wall_start = Instant::now();
   let mut totals = PhaseTotals::default();
@@ -267,7 +272,7 @@ fn run_authentication_phase(
   let t0 = Instant::now();
   let polynomials = files
     .into_par_iter()
-    .map(loader)
+    .map(|file| loader(file, config.padding_coeffs))
     .collect::<Result<Vec<_>, _>>()
     .map_err(|err| -> Box<dyn Error> { err })?;
   totals.load_and_pack = t0.elapsed();
@@ -313,7 +318,7 @@ fn run_authentication_phase(
     .map(|(record, _)| record)
     .collect::<Vec<_>>();
 
-  let 1s = if config.parallel_verification {
+  let horner_evals = if config.parallel_verification {
     let t0 = Instant::now();
     let horner_evals = polynomials
       .par_iter()
@@ -601,6 +606,7 @@ fn parse_frame_file(path: PathBuf) -> Result<Option<SourceFile>, Box<dyn Error>>
 
 fn read_channel_polynomial(
   file: SourceFile,
+  padding_coeffs: usize,
 ) -> Result<PackedPolynomial, Box<dyn Error + Send + Sync>> {
   let Some(channel) = file.channel else {
     return Err(
@@ -623,11 +629,12 @@ fn read_channel_polynomial(
     channel_seed_base(file.frame_index, channel) + CHANNEL_INPUT_CHALLENGE_OFFSET,
   );
 
-  build_packed_polynomial(file, width, height, coeffs, challenge)
+  build_packed_polynomial(file, width, height, coeffs, challenge, padding_coeffs)
 }
 
 fn read_frame_polynomial(
   file: SourceFile,
+  padding_coeffs: usize,
 ) -> Result<PackedPolynomial, Box<dyn Error + Send + Sync>> {
   let image = ImageReader::open(&file.path)?.decode()?.into_rgb8();
   let (width, height) = image.dimensions();
@@ -642,7 +649,7 @@ fn read_frame_polynomial(
   let challenge =
     deterministic_challenge(frame_seed_base(file.frame_index) + FRAME_INPUT_CHALLENGE_OFFSET);
 
-  build_packed_polynomial(file, width, height, coeffs, challenge)
+  build_packed_polynomial(file, width, height, coeffs, challenge, padding_coeffs)
 }
 
 fn build_packed_polynomial(
@@ -651,6 +658,7 @@ fn build_packed_polynomial(
   height: u32,
   coeffs: Vec<Fr>,
   challenge: Fr,
+  padding_coeffs: usize,
 ) -> Result<PackedPolynomial, Box<dyn Error + Send + Sync>> {
   if coeffs.is_empty() {
     return Err(
@@ -662,7 +670,20 @@ fn build_packed_polynomial(
     );
   }
 
-  let ark_coeffs_little_endian = coeffs.iter().rev().copied().collect();
+  // KZG stores coefficients in ascending degree order. Appending the mask
+  // to these coefficients represents f(X) + X^n r(X).
+  let mut ark_coeffs_little_endian = coeffs;
+  ark_coeffs_little_endian.reverse();
+  if padding_coeffs != 0 {
+    ark_coeffs_little_endian.try_reserve_exact(padding_coeffs)?;
+    ark_coeffs_little_endian.extend(
+      rand::thread_rng()
+        .sample_iter::<Fr, _>(Standard)
+        .take(padding_coeffs),
+    );
+  }
+  // The circuit-style Horner evaluation reads coefficients in descending order.
+  let coeffs = ark_coeffs_little_endian.iter().rev().copied().collect();
   let polynomial = UniPoly::from_coefficients_vec(ark_coeffs_little_endian);
 
   Ok(PackedPolynomial {
@@ -798,6 +819,7 @@ fn print_summary(
   println!("setup_degree={setup_degree}");
   println!("coefficients_min={min_coeffs} coefficients_max={max_coeffs}");
   println!("bytes_per_field_element={BYTES_PER_FIELD_ELEMENT}");
+  println!("padding_coeffs_per_polynomial={}", config.padding_coeffs);
   println!("commitment_bytes_total={total_commitment_bytes}");
   println!("opening_proof_bytes_total={total_opening_proof_bytes}");
   print_artifact_bytes_by_channel(

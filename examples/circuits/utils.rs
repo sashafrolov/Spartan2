@@ -1,5 +1,7 @@
 use image::{GrayImage, ImageReader, RgbImage};
 
+use bellpepper_core::{ConstraintSystem, LinearCombination, SynthesisError, num::AllocatedNum};
+
 use ff::{Field, PrimeField};
 use rayon::prelude::*;
 
@@ -55,6 +57,75 @@ pub fn read_mono_png(path: &str) -> Vec<Vec<u8>> {
 pub fn gen_rand_scalar<F: Field>() -> F {
   let mut rng: rand::prelude::ThreadRng = rand::thread_rng();
   F::random(&mut rng)
+}
+
+/// Evaluates f(X) + X^n r(X), with packed pixels in descending degree order
+/// and the coefficients of r in ascending degree order.
+pub fn evaluate_masked_input_polynomial<F: Field>(
+  packed_coefficients: &[F],
+  mask_coefficients: &[F],
+  point: F,
+) -> F {
+  mask_coefficients
+    .iter()
+    .rev()
+    .chain(packed_coefficients)
+    .fold(F::ZERO, |evaluation, coefficient| {
+      evaluation * point + coefficient
+    })
+}
+
+/// Constrains the same Horner evaluation using private mask coefficients and
+/// linear combinations of the allocated input pixels.
+pub fn allocate_masked_input_evaluation<F: PrimeField, CS: ConstraintSystem<F>>(
+  cs: &mut CS,
+  challenge: F,
+  allocated_challenge: &AllocatedNum<F>,
+  mask_coefficients: &[F],
+  packed_coefficients: Vec<(LinearCombination<F>, F)>,
+) -> Result<AllocatedNum<F>, SynthesisError> {
+  let mask_terms = mask_coefficients
+    .iter()
+    .enumerate()
+    .rev()
+    .map(|(index, &coefficient)| {
+      let variable = AllocatedNum::alloc(
+        cs.namespace(|| format!("input polynomial mask {index}")),
+        || Ok(coefficient),
+      )?;
+      Ok((
+        LinearCombination::zero() + variable.get_variable(),
+        coefficient,
+      ))
+    })
+    .collect::<Result<Vec<_>, SynthesisError>>()?;
+  let mut terms = mask_terms.into_iter().chain(packed_coefficients);
+  let (first, mut evaluation) = terms.next().ok_or(SynthesisError::AssignmentMissing)?;
+
+  let mut previous = AllocatedNum::alloc(cs.namespace(|| "input poly eval 0"), || Ok(evaluation))?;
+  cs.enforce(
+    || "input poly eval constraint 0",
+    |lc| lc + previous.get_variable(),
+    |lc| lc + CS::one(),
+    |lc| lc + &first,
+  );
+
+  for (index, (coefficient, value)) in terms.enumerate() {
+    let step = index + 1;
+    evaluation = evaluation * challenge + value;
+    let next = AllocatedNum::alloc(cs.namespace(|| format!("input poly eval {step}")), || {
+      Ok(evaluation)
+    })?;
+    cs.enforce(
+      || format!("input poly eval constraint {step}"),
+      |lc| lc + previous.get_variable(),
+      |lc| lc + allocated_challenge.get_variable(),
+      |lc| lc + next.get_variable() - &coefficient,
+    );
+    previous = next;
+  }
+
+  Ok(previous)
 }
 
 pub fn inner_product<F: PrimeField>(u: &[F], v: &[F]) -> F {
